@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Esteira Runner 3D - ESP32 BLE</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    body {
+      background-color: #090d16;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+    }
+    header {
+      background: rgba(15, 23, 42, 0.92);
+      padding: 10px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #1e293b;
+      z-index: 10;
+    }
+    .status-badge {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background-color: #ef4444;
+      box-shadow: 0 0 8px #ef4444;
+      transition: all 0.3s;
+    }
+    .dot.connected {
+      background-color: #22c55e;
+      box-shadow: 0 0 8px #22c55e;
+    }
+    button {
+      background: #2563eb;
+      color: white;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    button:active {
+      transform: scale(0.96);
+    }
+    button.disconnect {
+      background: #dc2626;
+    }
+    .hud {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      padding: 8px 12px;
+      background: rgba(15, 23, 42, 0.88);
+      border-bottom: 1px solid #1e293b;
+      z-index: 10;
+    }
+    .card {
+      background: #090d16;
+      padding: 6px 4px;
+      border-radius: 8px;
+      text-align: center;
+      border: 1px solid #1e293b;
+    }
+    .card-label {
+      font-size: 0.6rem;
+      text-transform: uppercase;
+      color: #94a3b8;
+    }
+    .card-value {
+      font-size: 1rem;
+      font-weight: 800;
+      color: #38bdf8;
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .card-value.highlight {
+      color: #34d399;
+    }
+    #canvas-container {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      overflow: hidden;
+    }
+    .controls-bar {
+      background: #0f172a;
+      padding: 10px 14px;
+      border-top: 1px solid #1e293b;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      z-index: 10;
+    }
+    .controls-bar label {
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+    input[type="range"] {
+      flex: 1;
+      accent-color: #38bdf8;
+    }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+
+  <header>
+    <div class="status-badge">
+      <div id="status-dot" class="dot"></div>
+      <span id="status-text">Desconectado</span>
+    </div>
+    <button id="btn-connect" onclick="toggleBluetooth()">Conectar ESP32</button>
+  </header>
+
+  <div class="hud">
+    <div class="card">
+      <div class="card-label">Velocidade</div>
+      <div class="card-value" id="hud-kmh">0.00 <small style="font-size:0.6rem">km/h</small></div>
+    </div>
+    <div class="card">
+      <div class="card-label">RPM Polia</div>
+      <div class="card-value" id="hud-rpm">0.0</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Distância</div>
+      <div class="card-value" id="hud-dist">0.00 <small style="font-size:0.6rem">km</small></div>
+    </div>
+    <div class="card">
+      <div class="card-label">Portais</div>
+      <div class="card-value highlight" id="hud-gates">0</div>
+    </div>
+  </div>
+
+  <div id="canvas-container"></div>
+
+  <div class="controls-bar">
+    <label for="sim-slider">Simular km/h:</label>
+    <input type="range" id="sim-slider" min="0" max="18" step="0.5" value="0" oninput="atualizarSimulacao(this.value)" />
+    <span id="sim-val" style="font-size:0.85rem; font-weight:bold; width:40px; text-align:right;">0.0</span>
+  </div>
+
+  <script>
+    // ==========================================
+    // BLUETOOTH BLE (MESMOS UUIDs DO ESP32)
+    // ==========================================
+    const SERVICE_UUID = "12345678-1234-1234-1234-123456789000";
+    const CHARACTERISTIC_UUID = "12345678-1234-1234-1234-123456789001";
+
+    let bleDevice = null;
+    let bleCharacteristic = null;
+    let conectado = false;
+
+    let rpmAtual = 0;
+    let velocidadeAlvoKmh = 0;
+    let velocidadeSuaveKmh = 0;
+    let distanciaMetros = 0;
+    let portaisAtravessados = 0;
+
+    async function toggleBluetooth() {
+      if (conectado && bleDevice) {
+        bleDevice.gatt.disconnect();
+        return;
+      }
+
+      if (!navigator.bluetooth) {
+        alert("Web Bluetooth não disponível. Abra no Google Chrome em HTTPS.");
+        return;
+      }
+
+      try {
+        atualizarStatusUI("Buscando...", false);
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ name: "ESTEIRA_ESP32" }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        bleDevice.addEventListener("gattserverdisconnected", onDesconectado);
+
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        bleCharacteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+
+        await bleCharacteristic.startNotifications();
+        bleCharacteristic.addEventListener("characteristicvaluechanged", aoReceberDadosBLE);
+
+        conectado = true;
+        document.getElementById("sim-slider").value = 0;
+        document.getElementById("sim-val").innerText = "0.0";
+        atualizarStatusUI("ESTEIRA_ESP32", true);
+      } catch (erro) {
+        console.error("Erro BLE:", erro);
+        atualizarStatusUI("Desconectado", false);
+      }
+    }
+
+    function onDesconectado() {
+      conectado = false;
+      velocidadeAlvoKmh = 0;
+      rpmAtual = 0;
+      atualizarStatusUI("Desconectado", false);
+    }
+
+    function atualizarStatusUI(texto, isConnected) {
+      const dot = document.getElementById("status-dot");
+      const statusText = document.getElementById("status-text");
+      const btn = document.getElementById("btn-connect");
+
+      statusText.innerText = texto;
+      if (isConnected) {
+        dot.classList.add("connected");
+        btn.innerText = "Desconectar";
+        btn.classList.add("disconnect");
+      } else {
+        dot.classList.remove("connected");
+        btn.innerText = "Conectar ESP32";
+        btn.classList.remove("disconnect");
+      }
+    }
+
+    function aoReceberDadosBLE(event) {
+      const decoder = new TextDecoder("utf-8");
+      const texto = decoder.decode(event.target.value).trim();
+      const partes = texto.split(",");
+      if (partes.length >= 2) {
+        const rpmLido = parseFloat(partes[0]);
+        const velLida = parseFloat(partes[1]);
+        if (!isNaN(rpmLido)) rpmAtual = rpmLido;
+        if (!isNaN(velLida)) velocidadeAlvoKmh = Math.max(0, velLida);
+      }
+    }
+
+    function atualizarSimulacao(valor) {
+      if (conectado) return;
+      velocidadeAlvoKmh = parseFloat(valor);
+      rpmAtual = velocidadeAlvoKmh * 53.05;
+      document.getElementById("sim-val").innerText = velocidadeAlvoKmh.toFixed(1);
+    }
+
+    // ==========================================
+    // MOTOR 3D (THREE.JS - TERCEIRA PESSOA)
+    // ==========================================
+    const container = document.getElementById("canvas-container");
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x090d16);
+    scene.fog = new THREE.FogExp2(0x090d16, 0.016);
+
+    const camera = new THREE.PerspectiveCamera(
+      60,
+      container.clientWidth / container.clientHeight,
+      0.1,
+      150
+    );
+    // Câmera atrás e acima do personagem (terceira pessoa de costas)
+    camera.position.set(0, 2.6, 4.2);
+    camera.lookAt(0, 1.3, -6);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    container.appendChild(renderer.domElement);
+
+    // Iluminação
+    const hemiLight = new THREE.HemisphereLight(0x7dd3fc, 0x1e1b4b, 0.9);
+    scene.add(hemiLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.1);
+    dirLight.position.set(5, 12, 8);
+    dirLight.castShadow = true;
+    scene.add(dirLight);
+
+    // Pista / Estrada 3D
+    const pistaGeo = new THREE.PlaneGeometry(8, 220);
+    const pistaMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.8
+    });
+    const pista = new THREE.Mesh(pistaGeo, pistaMat);
+    pista.rotation.x = -Math.PI / 2;
+    pista.position.z = -90;
+    pista.receiveShadow = true;
+    scene.add(pista);
+
+    // Bordas neon da pista
+    const bordaGeo = new THREE.BoxGeometry(0.18, 0.12, 220);
+    const bordaMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    const bordaEsq = new THREE.Mesh(bordaGeo, bordaMat);
+    bordaEsq.position.set(-3.9, 0.06, -90);
+    scene.add(bordaEsq);
+
+    const bordaDir = new THREE.Mesh(bordaGeo, bordaMat);
+    bordaDir.position.set(3.9, 0.06, -90);
+    scene.add(bordaDir);
+
+    // Faixas centrais móveis
+    const faixas = [];
+    const faixaGeo = new THREE.PlaneGeometry(0.22, 2.2);
+    const faixaMat = new THREE.MeshBasicMaterial({ color: 0x94a3b8 });
+    for (let z = 5; z > -140; z -= 6) {
+      const faixa = new THREE.Mesh(faixaGeo, faixaMat);
+      faixa.rotation.x = -Math.PI / 2;
+      faixa.position.set(0, 0.01, z);
+      scene.add(faixa);
+      faixas.push(faixa);
+    }
+
+    // Postes laterais e cenários para sensação de velocidade
+    const postes = [];
+    const posteGeo = new THREE.CylinderGeometry(0.08, 0.08, 3.8, 8);
+    const posteMat = new THREE.MeshStandardMaterial({ color: 0x475569 });
+    const luzPosteGeo = new THREE.SphereGeometry(0.18, 8, 8);
+    const luzPosteMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+
+    for (let z = 0; z > -140; z -= 14) {
+      [-4.6, 4.6].forEach((ladoX) => {
+        const grupoPoste = new THREE.Group();
+        const haste = new THREE.Mesh(posteGeo, posteMat);
+        haste.position.y = 1.9;
+        const lampada = new THREE.Mesh(luzPosteGeo, luzPosteMat);
+        lampada.position.y = 3.85;
+        grupoPoste.add(haste, lampada);
+        grupoPoste.position.set(ladoX, 0, z);
+        scene.add(grupoPoste);
+        postes.push(grupoPoste);
+      });
+    }
+
+    // Portais de energia (checkpoints atravessáveis sem pulo)
+    const portais = [];
+    const portalGeo = new THREE.TorusGeometry(2.6, 0.09, 10, 32, Math.PI);
+    const portalMat = new THREE.MeshBasicMaterial({ color: 0x34d399 });
+    for (let i = 1; i <= 3; i++) {
+      const portal = new THREE.Mesh(portalGeo, portalMat);
+      portal.position.set(0, 0, -i * 45);
+      portal.userData.contado = false;
+      scene.add(portal);
+      portais.push(portal);
+    }
+
+    // ==========================================
+    // PERSONAGEM 3D ARTICULADO (DE COSTAS)
+    // ==========================================
+    const runner = new THREE.Group();
+    scene.add(runner);
+
+    const matCamisa = new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.4 });
+    const matShort = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.6 });
+    const matPele = new THREE.MeshStandardMaterial({ color: 0xfde68a, roughness: 0.5 });
+    const matTenis = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.3 });
+    const matFaixa = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+
+    // Tronco
+    const corpoGroup = new THREE.Group();
+    corpoGroup.position.y = 1.05;
+    runner.add(corpoGroup);
+
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.72, 0.3), matCamisa);
+    torso.position.y = 0.36;
+    torso.castShadow = true;
+    corpoGroup.add(torso);
+
+    // Número nas costas da camisa
+    const detalheCostas = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.28, 0.28),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+    );
+    detalheCostas.position.set(0, 0.4, 0.155);
+    corpoGroup.add(detalheCostas);
+
+    // Cabeça
+    const cabeca = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), matPele);
+    cabeca.position.y = 0.96;
+    cabeca.castShadow = true;
+    corpoGroup.add(cabeca);
+
+    const faixaCabeca = new THREE.Mesh(new THREE.CylinderGeometry(0.225, 0.225, 0.07, 16), matFaixa);
+    faixaCabeca.position.y = 1.0;
+    corpoGroup.add(faixaCabeca);
+
+    // Função para criar braços e pernas com pivô na articulação
+    function criarMembro(largura, altura, profundidade, material, corPonta) {
+      const pivo = new THREE.Group();
+      const malha = new THREE.Mesh(new THREE.BoxGeometry(largura, altura, profundidade), material);
+      malha.position.y = -altura / 2;
+      malha.castShadow = true;
+      pivo.add(malha);
+
+      if (corPonta) {
+        const ponta = new THREE.Mesh(
+          new THREE.BoxGeometry(largura * 1.05, 0.14, profundidade * 1.4),
+          corPonta
+        );
+        ponta.position.set(0, -altura + 0.05, -0.04);
+        pivo.add(ponta);
+      }
+      return pivo;
+    }
+
+    const bracoEsq = criarMembro(0.16, 0.62, 0.16, matPele, null);
+    bracoEsq.position.set(-0.38, 0.68, 0);
+    corpoGroup.add(bracoEsq);
+
+    const bracoDir = criarMembro(0.16, 0.62, 0.16, matPele, null);
+    bracoDir.position.set(0.38, 0.68, 0);
+    corpoGroup.add(bracoDir);
+
+    const pernaEsq = criarMembro(0.2, 0.92, 0.22, matShort, matTenis);
+    pernaEsq.position.set(-0.16, 1.05, 0);
+    runner.add(pernaEsq);
+
+    const pernaDir = criarMembro(0.2, 0.92, 0.22, matShort, matTenis);
+    pernaDir.position.set(0.16, 1.05, 0);
+    runner.add(pernaDir);
+
+    // ==========================================
+    // LOOP DE ANIMAÇÃO E FÍSICA
+    // ==========================================
+    let cicloPassada = 0;
+    let ultimoTempo = performance.now();
+
+    function animar(agora) {
+      requestAnimationFrame(animar);
+
+      const dt = Math.min(0.05, (agora - ultimoTempo) / 1000);
+      ultimoTempo = agora;
+
+      // Suavização da velocidade recebida do ESP32
+      velocidadeSuaveKmh += (velocidadeAlvoKmh - velocidadeSuaveKmh) * Math.min(1, dt * 8);
+      if (velocidadeSuaveKmh < 0.05 && velocidadeAlvoKmh === 0) {
+        velocidadeSuaveKmh = 0;
+      }
+
+      const velocidadeMs = velocidadeSuaveKmh / 3.6;
+      distanciaMetros += velocidadeMs * dt;
+
+      // Atualiza HUD
+      document.getElementById("hud-kmh").innerHTML = `${velocidadeSuaveKmh.toFixed(2)} <small style="font-size:0.6rem">km/h</small>`;
+      document.getElementById("hud-rpm").innerText = rpmAtual.toFixed(1);
+      document.getElementById("hud-dist").innerHTML = `${(distanciaMetros / 1000).toFixed(2)} <small style="font-size:0.6rem">km</small>`;
+
+      // Deslocamento do cenário 3D (escala visual realista)
+      const avancoMundo = velocidadeMs * 3.8 * dt;
+
+      for (const f of faixas) {
+        f.position.z += avancoMundo;
+        if (f.position.z > 8) f.position.z -= 144;
+      }
+
+      for (const p of postes) {
+        p.position.z += avancoMundo;
+        if (p.position.z > 10) p.position.z -= 140;
+      }
+
+      for (const portal of portais) {
+        portal.position.z += avancoMundo;
+        if (portal.position.z > 0 && !portal.userData.contado) {
+          portal.userData.contado = true;
+          portaisAtravessados++;
+          document.getElementById("hud-gates").innerText = portaisAtravessados;
+        }
+        if (portal.position.z > 8) {
+          portal.position.z -= 135;
+          portal.userData.contado = false;
+        }
+      }
+
+      // Animação biomecânica do boneco em 3D
+      if (velocidadeSuaveKmh > 0.2) {
+        const freq = 4.5 + velocidadeSuaveKmh * 1.15;
+        cicloPassada += freq * dt;
+
+        const amplitudePerna = Math.min(0.95, 0.35 + velocidadeSuaveKmh * 0.045);
+        const balanco = Math.sin(cicloPassada) * amplitudePerna;
+
+        pernaEsq.rotation.x = balanco;
+        pernaDir.rotation.x = -balanco;
+
+        bracoEsq.rotation.x = -balanco * 0.85;
+        bracoDir.rotation.x = balanco * 0.85;
+
+        // Oscilação vertical natural da passada e leve inclinação para frente
+        runner.position.y = Math.abs(Math.cos(cicloPassada)) * Math.min(0.14, velocidadeSuaveKmh * 0.01);
+        corpoGroup.rotation.x = -Math.min(0.24, velocidadeSuaveKmh * 0.015);
+      } else {
+        // Respiração suave quando parado
+        cicloPassada += 2.2 * dt;
+        pernaEsq.rotation.x *= 0.85;
+        pernaDir.rotation.x *= 0.85;
+        bracoEsq.rotation.x *= 0.85;
+        bracoDir.rotation.x *= 0.85;
+        runner.position.y = 0;
+        corpoGroup.rotation.x = 0;
+        corpoGroup.position.y = 1.05 + Math.sin(cicloPassada) * 0.015;
+      }
+
+      // Câmera acompanha levemente o movimento e abre o campo de visão em alta velocidade
+      camera.fov = 60 + Math.min(12, velocidadeSuaveKmh * 0.7);
+      camera.updateProjectionMatrix();
+      camera.position.y = 2.55 + runner.position.y * 0.35;
+
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener("resize", () => {
+      camera.aspect = container.clientWidth / container.clientHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(container.clientWidth, container.clientHeight);
+    });
+
+    requestAnimationFrame(animar);
+  </script>
+</body>
+</html>
